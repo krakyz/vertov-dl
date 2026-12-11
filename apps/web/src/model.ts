@@ -3,7 +3,7 @@ export type Format = {
   abr?: number | null; tbr?: number | null; asr?: number | null; audio_channels?: number | null;
   filesize?: number | null; filesize_approx?: number | null; protocol?: string;
 };
-export type Details = { artifact_media?: {media_type: 'video' | 'audio'; video_codec: string | null; audio_codec: string | null; width?: number | null; height?: number | null; fps?: number | null}; title?: string; duration?: number | null; formats?: Format[];
+export type Details = { queued_at?: number; artifact_media?: {media_type: 'video' | 'audio'; video_codec: string | null; audio_codec: string | null; width?: number | null; height?: number | null; fps?: number | null}; title?: string; duration?: number | null; formats?: Format[];
   uploader?: string | null; has_thumbnail?: boolean; conversion_source?: string; source_probe_id?: string };
 export type Job = {
   id: string; kind: 'probe' | 'download'; state: string; title: string; message: string;
@@ -48,6 +48,7 @@ export function batchRows(current: string[]) {
 
 export function pasteRows(current: string[], index: number, text: string, batch: boolean) {
   const incoming = text.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+  if (incoming.some(value => value.length > 4096)) throw new Error('Максимальная длина ссылки — 4096 символов.');
   if (!incoming.length) return { values: [...current], focus: index };
   if (!batch) return { values: [incoming[0]], focus: 0 };
   const filled = current.filter(value => value.trim());

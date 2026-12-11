@@ -39,6 +39,13 @@ export class LibraryView {
       this.renderSelection();
     });
   }
+  reset() {
+    this.snapshot = undefined;
+    this.selected.clear();
+    this.rows.clear();
+    this.root.replaceChildren();
+    this.renderSelection();
+  }
   private renderSelection() {
     const count=this.selected.size,total=[...this.rows.keys()].filter(id=>this.snapshot?.items.find(item=>item.id===id)?.state==='completed').length;
     if (!count) this.selecting=false;

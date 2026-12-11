@@ -140,12 +140,12 @@ export class MediaCard {
     this.root.dataset.singleAction = locked && lockedKind ? lockedKind : '';
     this.cancellation.update(working && !(download && lockedKind==='audio') ? this.current!.id : undefined, options.authenticated);
     const resumable=download?.state==='failed';
-    query(this.root, '.download-audio').textContent=resumable && download.preset==='audio' ? 'Продолжить MP3' : download?.state==='completed' && mediaName(download)==='Аудио' ? 'Скачать аудио ещё раз' : 'Скачать аудио';
+    query(this.root, '.download-audio').textContent=resumable && download.preset==='audio' ? 'Повторить MP3' : download?.state==='completed' && mediaName(download)==='Аудио' ? 'Скачать аудио ещё раз' : 'Скачать аудио';
     if(resumable) {
       const audio=download.preset==='audio';
       query<HTMLButtonElement>(this.root,'.download-audio').disabled=!audio || !options.authenticated || Boolean(entry.sending);
       query<HTMLButtonElement>(this.root,'.download-video').disabled=audio || !options.authenticated || Boolean(entry.sending);
-      if(!audio) query(this.root,'.download-video').textContent='Продолжить скачивание видео';
+      if(!audio) query(this.root,'.download-video').textContent='Повторить скачивание видео';
       query<HTMLElement>(this.root,'.card-options').hidden=true;
     }
     this.audioCancellation.update(download && active(download) && lockedKind==='audio' ? download.id : undefined, options.authenticated);
