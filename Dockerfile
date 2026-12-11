@@ -33,5 +33,5 @@ RUN chmod 755 /opt/media-tools/ffmpeg /opt/media-tools/ffprobe
 COPY --from=web /build/apps/web/dist /app/web
 USER 10001:10001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:47831/healthz', timeout=3)"
+    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.getenv('MEDIA_PORT','47831'), timeout=3)"
 CMD ["python", "-m", "media_loader"]
