@@ -1,9 +1,9 @@
 import asyncio
-import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import time
 from contextlib import asynccontextmanager
@@ -12,9 +12,10 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from sqlalchemy.exc import OperationalError
 
 from . import __version__
 from .config import Settings
@@ -86,23 +87,13 @@ def create_app(settings: Settings, *, run_manager=True):
     library = Library(settings, store)
     metadata_cache = MetadataCache()
 
-    key = hashlib.sha256(settings.auth_token.get_secret_value().encode()).digest()
+    sessions = {}
     gateway = Gateway(settings.proxy_url)
     manager = None
 
-    def signature(expires):
-        return hmac.new(key, expires.encode(), "sha256").hexdigest()
-
     def authenticated(request: Request):
-        value = request.cookies.get("media_session", "")
-        if not re.fullmatch(r"[0-9]{1,12}\.[a-f0-9]{64}", value):
-            raise HTTPException(401, "Требуется вход")
-        expires, _, digest = value.partition(".")
-        if (
-            not expires.isdigit()
-            or int(expires) <= time.time()
-            or not hmac.compare_digest(signature(expires), digest)
-        ):
+        token = request.cookies.get("media_session", "")
+        if sessions.get(token, 0) <= time.time():
             raise HTTPException(401, "Требуется вход")
 
     @asynccontextmanager
@@ -115,6 +106,7 @@ def create_app(settings: Settings, *, run_manager=True):
             manager = Manager(settings, store, port, metadata_cache)
             manager.recover()
             task = asyncio.create_task(manager.run())
+            app.state.scheduler = task
             from .artifact import enrich_library
 
             enrichment = asyncio.create_task(enrich_library(settings, store))
@@ -138,6 +130,11 @@ def create_app(settings: Settings, *, run_manager=True):
         redoc_url=None,
         openapi_url=None,
     )
+
+    @app.exception_handler(OperationalError)
+    async def database_unavailable(request, exc):
+        return JSONResponse({"detail": "База данных временно недоступна"}, status_code=503)
+
     app.state.store = store
     app.state.metadata_cache = metadata_cache
     attempts = []
@@ -171,6 +168,8 @@ def create_app(settings: Settings, *, run_manager=True):
 
     @app.get("/healthz")
     def health():
+        if getattr(app.state, "scheduler", None) and app.state.scheduler.done():
+            raise HTTPException(503, "Планировщик остановлен")
         return {"status": "ok", "version": __version__}
 
     @app.post("/api/login")
@@ -184,10 +183,15 @@ def create_app(settings: Settings, *, run_manager=True):
             body.token.get_secret_value().encode(), settings.auth_token.get_secret_value().encode()
         ):
             raise HTTPException(401, "Неверный ключ")
-        expires = str(int(time.time()) + 12 * 3600)
+        now_wall = time.time()
+        for token in list(sessions):
+            if sessions[token] <= now_wall:
+                del sessions[token]
+        token = secrets.token_urlsafe(32)
+        sessions[token] = now_wall + 12 * 3600
         response.set_cookie(
             "media_session",
-            f"{expires}.{signature(expires)}",
+            token,
             httponly=True,
             samesite="strict",
             secure=settings.secure_cookie,
@@ -196,7 +200,8 @@ def create_app(settings: Settings, *, run_manager=True):
         return {"ok": True}
 
     @app.post("/api/logout")
-    async def logout(response: Response):
+    async def logout(request: Request, response: Response):
+        sessions.pop(request.cookies.get("media_session", ""), None)
         response.delete_cookie("media_session")
         return {"ok": True}
 
@@ -211,12 +216,13 @@ def create_app(settings: Settings, *, run_manager=True):
     def capacity(exclude_id=None):
         if sum(job["id"] != exclude_id for job in store.visible()) >= settings.max_jobs:
             raise HTTPException(409, "Лимит истории. Удалите старые задачи.")
-        if sum(job["state"] in ACTIVE for job in store.all()) >= 20:
+        if sum(job["state"] in ACTIVE for job in store.all(ACTIVE)) >= 20:
             raise HTTPException(409, "Очередь заполнена")
 
     def prepare_metadata(job_id, parent):
         details = dict(parent.get("details") or {})
         details.pop("_queue_hidden", None)
+        details.pop("queued_at", None)
         probe_id = parent["id"] if parent["kind"] == "probe" else details.get("source_probe_id")
         details["source_probe_id"] = probe_id
         source = settings.data_dir / "jobs" / parent["id"] / "thumbnail.img"
@@ -239,7 +245,11 @@ def create_app(settings: Settings, *, run_manager=True):
         return {"title": parent["title"], "details": details}
 
     def inherit_metadata(created, parent):
-        store.update(created["id"], **prepare_metadata(created["id"], parent))
+        fields = prepare_metadata(created["id"], parent)
+        fields["details"]["queued_at"] = (created.get("details") or {}).get(
+            "queued_at", created["created"]
+        )
+        store.update(created["id"], **fields)
         return public_job(store.get(created["id"]))
 
     def prepare_conversion(parent, previous=None):
@@ -249,36 +259,45 @@ def create_app(settings: Settings, *, run_manager=True):
         source = (source_dir / parent["artifact"]).resolve()
         if source.parent != source_dir or not source.is_file():
             raise HTTPException(409, "Исходный файл удалён")
-        created = previous or store.create("download", parent["source"], "audio")
-        folder = settings.data_dir / "jobs" / created["id"]
         input_name = "source" + source.suffix
-        try:
+        prepared_folder = None
+
+        def prepare(job_id):
+            nonlocal prepared_folder
+            folder = settings.data_dir / "jobs" / job_id
+            prepared_folder = folder
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not (folder / input_name).is_file():
                 os.link(source, folder / input_name)
-        except OSError:
+            metadata = prepare_metadata(job_id, parent)
+            metadata["details"].pop("artifact_media", None)
+            metadata["details"].update(conversion_source=parent["id"], conversion_input=input_name)
+            return metadata
+
+        try:
             if previous is None:
+                created = store.create("download", parent["source"], "audio", prepare=prepare)
+            else:
+                job_id = previous["id"]
+                metadata = prepare(job_id)
                 store.update(
-                    created["id"], state="failed", message="Не удалось подготовить локальный файл"
+                    job_id,
+                    **metadata,
+                    state="queued",
+                    progress=None,
+                    artifact=None,
+                    sha256=None,
+                    error_code=None,
+                    message="Конвертация в очереди",
                 )
-                store.dismiss(created["id"])
-                shutil.rmtree(folder, ignore_errors=True)
-            raise HTTPException(503, "Не удалось подготовить локальный файл") from None
-        inherit_metadata(created, parent)
-        details = dict(store.get(created["id"])["details"])
-        details.pop("artifact_media", None)
-        details.update(conversion_source=parent["id"], conversion_input=input_name)
-        store.update(
-            created["id"],
-            details=details,
-            state="queued",
-            progress=None,
-            artifact=None,
-            sha256=None,
-            error_code=None,
-            message="Конвертация в очереди",
-        )
-        return public_job(store.get(created["id"]))
+                created = store.get(job_id)
+        except Exception as error:
+            if previous is None and prepared_folder is not None:
+                shutil.rmtree(prepared_folder, ignore_errors=True)
+            if isinstance(error, OSError):
+                raise HTTPException(503, "Не удалось подготовить локальный файл") from None
+            raise
+        return public_job(created)
 
     auth = [Depends(authenticated)]
 
@@ -386,12 +405,18 @@ def create_app(settings: Settings, *, run_manager=True):
         if job["state"] not in ACTIVE:
             raise HTTPException(409, "Задача уже завершена")
         store.update(job_id, state="cancelled", message="Отменено пользователем")
+        if job["state"] == "queued" and (job.get("details") or {}).get("conversion_input"):
+            shutil.rmtree(settings.data_dir / "jobs" / job_id, ignore_errors=True)
         return {"ok": True}
 
     @app.post("/api/jobs/{job_id}/retry", status_code=202, dependencies=auth)
     async def retry(job_id: str):
-        capacity(job_id)
         job = get_job(job_id)
+        capacity(
+            job_id
+            if job["kind"] == "download" and job["state"] in {"failed", "cancelled"}
+            else None
+        )
         if job["state"] not in {"failed", "cancelled", "expired"}:
             raise HTTPException(409, "Повтор недоступен")
         conversion_source = (job.get("details") or {}).get("conversion_source")
@@ -482,6 +507,8 @@ def create_app(settings: Settings, *, run_manager=True):
         conversion_failed = job["state"] == "failed" and (job.get("details") or {}).get(
             "conversion_source"
         )
+        if job["kind"] == "download" and job["state"] == "expired":
+            return {"ok": True}
         if not conversion_failed and (
             job["kind"] != "download" or job["state"] != "completed" or not job["artifact"]
         ):

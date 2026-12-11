@@ -47,8 +47,12 @@ def test_exact_download_requires_a_format_from_probe(client):
 
 
 def test_exact_format_has_no_quality_fallback():
-    assert format_selector("download", "format:140") == "140"
-    assert format_selector("download", "format:139-drc") == "139-drc"
+    assert list(
+        format_selector("download", "format:best")(
+            {"formats": [{"format_id": "best"}, {"format_id": "other"}]}
+        )
+    ) == [{"format_id": "best"}]
+    assert list(format_selector("download", "format:139-drc")({"formats": []})) == []
     with pytest.raises(ValueError):
         format_selector("download", "format:18/best")
 
@@ -136,6 +140,7 @@ def test_cached_thumbnail_does_not_make_another_network_request(tmp_path):
 @pytest.mark.parametrize(
     ("kind", "preset", "tracks", "selected"),
     [
+        ("download", "format:best", ["best", "other"], "best"),
         ("download", "audio", ["muxed"], "muxed"),
         ("download", "audio", ["muxed", "audio"], "audio"),
         ("probe", "720", ["video", "audio"], "video+audio"),

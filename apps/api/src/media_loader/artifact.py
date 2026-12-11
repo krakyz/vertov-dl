@@ -65,19 +65,29 @@ def inspect_artifact(path: Path):
 async def enrich_library(settings, store):
     from .manager import stop_process
 
-    attempted = set()
+    attempts = {}
     while True:
-        for job in store.all():
+        candidates = store.all({"completed"})
+        live = {
+            job["id"]
+            for job in candidates
+            if job["artifact"]
+            and "fps" not in ((job.get("details") or {}).get("artifact_media") or {})
+        }
+        attempts = {key: value for key, value in attempts.items() if key in live}
+        for job in candidates:
+            count, next_try = attempts.get(job["id"], (0, 0))
             media = (job.get("details") or {}).get("artifact_media")
             if (
                 job["kind"] != "download"
                 or job["state"] != "completed"
                 or not job["artifact"]
                 or (media and "fps" in media)
-                or job["id"] in attempted
+                or count >= 4
+                or asyncio.get_running_loop().time() < next_try
             ):
                 continue
-            attempted.add(job["id"])
+            attempts[job["id"]] = (count + 1, asyncio.get_running_loop().time() + 2 ** (count + 1))
             directory = (settings.data_dir / "jobs" / job["id"]).resolve()
             path = (directory / job["artifact"]).resolve()
             if path.parent != directory or not path.is_file():
@@ -103,7 +113,7 @@ async def enrich_library(settings, store):
             except (OSError, ValueError, TimeoutError):
                 pass
             finally:
-                if process:
+                if process and process.returncode is None:
                     await stop_process(process)
             await asyncio.sleep(0)
         await asyncio.sleep(2)

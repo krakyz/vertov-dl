@@ -15,20 +15,11 @@ from .cookies import CookieError, CookieVault
 from .video import MP4VideoPP
 
 
-def prepare_selection(output, info):
-    selection = [
-        {"id": f.get("format_id"), "ext": f.get("ext")}
-        for f in info.get("requested_formats") or [info]
-    ]
-    manifest = output / "selection.json"
-    previous = json.loads(manifest.read_text()) if manifest.exists() else None
-    if previous != selection:
-        for old in output.glob("media.*"):
-            if old.is_file():
-                old.unlink()
-    temporary = output / "selection.pending"
-    temporary.write_text(json.dumps(selection), encoding="utf-8")
-    temporary.replace(manifest)
+def clear_previous_download(output):
+    # Format IDs do not prove that the upstream bytes are still identical.
+    for old in output.glob("media.*"):
+        if old.is_file():
+            old.unlink()
 
 
 def error_details(error):
@@ -84,7 +75,9 @@ def format_selector(kind, preset):
         format_id = preset.removeprefix("format:")
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", format_id):
             raise ValueError("Invalid format ID")
-        return format_id
+        return lambda context: (
+            item for item in context["formats"] if item["format_id"] == format_id
+        )
     if preset == "audio":
         return "bestaudio/best[acodec!=none]"
     if preset == "best":
@@ -178,10 +171,11 @@ def execute(spec):
         "quiet": True,
         "noplaylist": True,
         "cachedir": False,
-        "continuedl": True,
+        "continuedl": False,
         "socket_timeout": 20,
-        "retries": 2,
+        "retries": 0,
         "fragment_retries": 2,
+        "skip_unavailable_fragments": False,
         "extractor_retries": 1,
         "concurrent_fragment_downloads": 1,
         "max_filesize": spec["max_bytes"],
@@ -262,7 +256,7 @@ def execute(spec):
         print(json.dumps({"event": "phase", "state": "downloading"}), flush=True)
         if spec["preset"] != "audio" and info.get("vcodec") != "none":
             downloader.add_post_processor(MP4VideoPP(downloader))
-        prepare_selection(output, info)
+        clear_previous_download(output)
         downloader.process_info(info)
     files = [
         p

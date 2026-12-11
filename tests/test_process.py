@@ -121,15 +121,22 @@ async def test_preparation_failure_does_not_stop_queue(tmp_path, monkeypatch):
     manager = Manager(settings, store, 1)
     execute = manager.execute
 
+    finished = asyncio.Event()
+
     async def run_job(job):
         if job["id"] == first["id"]:
             await execute(job)
         else:
             store.update(job["id"], state="completed")
-            manager.stopping = True
+            finished.set()
 
     monkeypatch.setattr(manager, "execute", run_job)
-    await asyncio.wait_for(manager.run(), 5)
+    task = asyncio.create_task(manager.run())
+    try:
+        await asyncio.wait_for(finished.wait(), 5)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     assert store.get(first["id"])["state"] == "failed"
     assert store.get(second["id"])["state"] == "completed"
 
@@ -175,3 +182,98 @@ async def test_stop_process_kills_descendant_ignoring_term(tmp_path, leader_exit
         except ProcessLookupError:
             pass
         await process.wait()
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+async def test_cancel_survives_worker_exit_before_result_processing(
+    tmp_path, monkeypatch, exit_code
+):
+    settings = Settings(
+        data_dir=tmp_path, reserve_bytes=0, auth_token="test-only-token-123456789012345"
+    )
+    store = Store(tmp_path)
+    job = store.create("download", "https://example.org/test")
+    folder = tmp_path / "jobs" / job["id"]
+
+    async def events():
+        (folder / "media.part").write_bytes(b"partial")
+        (folder / "result.json").write_text(
+            '{"ok": false, "error_code": "network", "message": "fixture"}'
+        )
+        store.update(job["id"], state="cancelled")
+        if False:
+            yield b""
+
+    class Process:
+        returncode = exit_code
+        stdout = events()
+
+    async def spawn(*args, **kwargs):
+        return Process()
+
+    async def stop(process):
+        pass
+
+    monkeypatch.setattr(module.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(module, "stop_process", stop)
+    await Manager(settings, store, 1).execute(job)
+    assert store.get(job["id"])["state"] == "cancelled"
+    assert not folder.exists()
+
+
+async def test_cancel_between_selection_and_claim(tmp_path, monkeypatch):
+    settings = Settings(data_dir=tmp_path, auth_token="test-only-token-123456789012345")
+    store = Store(tmp_path)
+    job = store.create("probe", "https://example.org/synthetic")
+    store.update(job["id"], state="cancelled")
+    await Manager(settings, store, 1).execute(job)
+    assert store.get(job["id"])["state"] == "cancelled"
+    assert not (tmp_path / "jobs" / job["id"]).exists()
+
+
+@pytest.mark.parametrize("retry", [True, False])
+async def test_attempt_queue_time(tmp_path, monkeypatch, retry):
+    settings = Settings(
+        data_dir=tmp_path, auth_token="test-only-token-123456789012345", reserve_bytes=2**60
+    )
+    store = Store(tmp_path)
+    monkeypatch.setattr("time.time", lambda: 100 if retry else 86500)
+    job = store.create("download", "https://example.org/synthetic")
+    if retry:
+        store.update(job["id"], state="failed")
+        monkeypatch.setattr("time.time", lambda: 86500)
+        store.update(job["id"], state="queued")
+    monkeypatch.setattr("time.time", lambda: 86503)
+    await Manager(settings, store, 1).execute(store.get(job["id"]))
+    assert store.get(job["id"])["details"]["queue_seconds"] == 3
+
+
+async def test_scheduler_recovers_from_locked_cleanup(tmp_path, monkeypatch):
+    settings = Settings(data_dir=tmp_path, auth_token="test-only-token-123456789012345")
+    store = Store(tmp_path)
+    manager = Manager(settings, store, 1)
+    blocked, finished = asyncio.Event(), asyncio.Event()
+    with store.engine.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+
+        def expire():
+            blocked.set()
+            with store.engine.begin() as connection:
+                connection.exec_driver_sql("UPDATE jobs SET updated=updated WHERE 0")
+
+        async def execute(job):
+            store.update(job["id"], state="completed")
+            finished.set()
+
+        monkeypatch.setattr(manager, "expire", expire)
+        monkeypatch.setattr(manager, "execute", execute)
+        runner = asyncio.create_task(manager.run())
+        try:
+            await asyncio.wait_for(blocked.wait(), 2)
+            lock.rollback()
+            job = store.create("probe", "https://example.org/test")
+            await asyncio.wait_for(finished.wait(), 3)
+            assert store.get(job["id"])["state"] == "completed"
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)

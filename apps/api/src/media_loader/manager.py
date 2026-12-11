@@ -7,8 +7,9 @@ import signal
 import sys
 import time
 
+from sqlalchemy.exc import OperationalError
+
 from .library import Library
-from .store import public_job
 from .temporary import TemporaryFiles
 
 ACTIVE = {"queued", "probing", "downloading", "processing"}
@@ -55,7 +56,6 @@ async def stop_process(process):
 class Manager:
     def __init__(self, settings, store, guard_port, metadata_cache=None):
         self.settings, self.store, self.guard_port = settings, store, guard_port
-        self.stopping = False
         self.current_ids = set()
         self.metadata_cache = metadata_cache
 
@@ -80,9 +80,13 @@ class Manager:
                 self.current_ids.discard(job["id"])
 
         try:
-            while not self.stopping:
+            while True:
                 if time.monotonic() - last_cleanup >= 5:
-                    self.expire()
+                    try:
+                        self.expire()
+                    except OperationalError:
+                        await asyncio.sleep(0.5)
+                        continue
                     last_cleanup = time.monotonic()
                 for job_id in list(tasks):
                     task, _ = tasks[job_id]
@@ -107,9 +111,14 @@ class Manager:
                                 )
                         finally:
                             del tasks[job_id]
+                try:
+                    candidates = self.store.all({"queued"})
+                except OperationalError:
+                    await asyncio.sleep(0.5)
+                    continue
                 queued = [
                     job
-                    for job in reversed(self.store.all())
+                    for job in reversed(candidates)
                     if job["state"] == "queued" and job["id"] not in self.current_ids
                 ]
                 for job in queued:
@@ -130,7 +139,7 @@ class Manager:
         Library(self.settings, self.store).enforce()
         TemporaryFiles(self.settings, self.store).enforce()
         cutoff = time.time() - self.settings.retention_hours * 3600
-        for job in self.store.all():
+        for job in self.store.all({"failed", "completed", "cancelled"}):
             if job["kind"] == "download" and job["state"] == "completed" and job["artifact"]:
                 continue  # Library owns media expiry and retries failed filesystem removals.
             if (
@@ -148,12 +157,15 @@ class Manager:
 
     async def execute(self, job):
         job_id = job["id"]
+        if not self.store.claim(job_id):
+            return
         directory = (self.settings.data_dir / "jobs" / job_id).resolve()
         process = None
+        conversion_input = None
         spec_path = directory / "spec.json"
         try:
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            # Failed downloads resume in their existing directory; probes are new jobs.
+            # Retries use the existing task directory; the worker discards unverified media.
             spec = {
                 "kind": job["kind"],
                 "url": job["source"],
@@ -169,9 +181,18 @@ class Manager:
             spec_path, result_path = directory / "spec.json", directory / "result.json"
             spec_path.write_text(json.dumps(spec), encoding="utf-8")
             self.store.patch_details(
-                job_id, {"queue_seconds": round(max(0, time.time() - job["created"]), 3)}
+                job_id,
+                {
+                    "queue_seconds": round(
+                        max(
+                            0,
+                            time.time()
+                            - ((job.get("details") or {}).get("queued_at") or job["created"]),
+                        ),
+                        3,
+                    )
+                },
             )
-            self.store.update(job_id, state="probing", message="Получение данных через прокси")
             if shutil.disk_usage(directory).free < self.settings.reserve_bytes:
                 raise ValueError("disk")
             process = await asyncio.create_subprocess_exec(
@@ -229,6 +250,8 @@ class Manager:
             finally:
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)
+            if self.store.get(job_id)["state"] == "cancelled":
+                return
             if self.store.get(job_id)["state"] == "completed" and (
                 process.returncode != 0 or not result_path.exists()
             ):
@@ -273,7 +296,7 @@ class Manager:
                 if self.metadata_cache:
                     self.metadata_cache.put(self.store.get(job_id))
         except asyncio.CancelledError:
-            if self.store.get(job_id)["state"] == "completed":
+            if self.store.get(job_id)["state"] in {"completed", "cancelled"}:
                 raise
             self.store.update(
                 job_id,
@@ -283,14 +306,14 @@ class Manager:
             )
             raise
         except (OSError, ValueError, KeyError) as error:
-            if self.store.get(job_id)["state"] == "completed":
+            if self.store.get(job_id)["state"] in {"completed", "cancelled"}:
                 return
             reason = str(error) if isinstance(error, ValueError) else "worker"
             code, message = {
                 "disk": ("disk_limit", "Недостаточно места или превышен лимит временных файлов."),
                 "timeout": (
                     "timeout",
-                    "Превышено время выполнения задачи. Можно продолжить загрузку.",
+                    "Превышено время выполнения задачи. Можно повторить загрузку.",
                 ),
             }.get(reason, ("worker", "Не удалось завершить обработку. Можно повторить задачу."))
             self.store.update(job_id, state="failed", error_code=code, message=message)
@@ -300,6 +323,8 @@ class Manager:
             if spec_path.is_file():
                 spec_path.unlink(missing_ok=True)
             current = self.store.get(job_id)
+            if current["state"] == "completed" and conversion_input:
+                (directory / conversion_input).unlink(missing_ok=True)
             if current["state"] != "completed" and not (
                 current["kind"] == "download" and current["state"] == "failed"
             ):
@@ -332,6 +357,3 @@ class Manager:
                     )
                 except OSError:
                     pass
-
-    def snapshot(self):
-        return [public_job(job) for job in self.store.visible()]

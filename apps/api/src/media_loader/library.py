@@ -10,11 +10,20 @@ class Library:
 
     def items(self):
         result = []
-        for job in self.store.all():
+        for job in self.store.all({"completed"}):
             if job["kind"] != "download" or job["state"] != "completed" or not job["artifact"]:
                 continue
             folder = (self.settings.data_dir / "jobs" / job["id"]).resolve()
             path = (folder / job["artifact"]).resolve()
+            if (
+                path.parent == folder
+                and not path.exists()
+                and not self.store.deliveries.get(job["id"])
+            ):
+                self.store.update(
+                    job["id"], state="expired", artifact=None, message="Файл отсутствует"
+                )
+                continue
             if path.parent != folder or not path.is_file():
                 continue
             try:
@@ -33,7 +42,7 @@ class Library:
 
     def snapshot(self):
         items = self.items()
-        for job in self.store.all():
+        for job in self.store.visible():
             if (
                 (job.get("details") or {}).get("conversion_source")
                 and job["state"] in {"queued", "probing", "processing", "failed"}

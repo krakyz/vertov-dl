@@ -1,4 +1,4 @@
-"""Real yt-dlp HTTP downloader resumes a partial file across process restarts."""
+"""A failed HTTP transfer must never mix versions across worker attempts."""
 
 import hashlib
 import http.server
@@ -7,7 +7,7 @@ import sys
 import threading
 
 
-def test_http_partial_resume_across_process_restart(tmp_path):
+def test_http_retry_discards_unverified_bytes(tmp_path):
     payload = bytes(range(256)) * 8192
     ranges = []
     first = True
@@ -22,6 +22,7 @@ def test_http_partial_resume_across_process_restart(tmp_path):
             ranges.append(header)
             offset = int(header.split("=")[1].split("-")[0]) if header else 0
             self.send_response(206 if header else 200)
+            self.send_header("ETag", '"first"' if first else '"second"')
             self.send_header("Content-Length", str(len(payload) - offset))
             if header:
                 self.send_header(
@@ -30,7 +31,7 @@ def test_http_partial_resume_across_process_restart(tmp_path):
             self.end_headers()
             if first:
                 first = False
-                self.wfile.write(payload[: len(payload) // 2])
+                self.wfile.write(bytes(len(payload) // 2))
                 self.wfile.flush()
                 self.close_connection = True
             else:
@@ -43,7 +44,7 @@ def test_http_partial_resume_across_process_restart(tmp_path):
     code = """
 import sys,yt_dlp
 from yt_dlp.downloader.http import HttpFD
-with yt_dlp.YoutubeDL({'quiet':True,'noprogress':True,'retries':0,'continuedl':True,'proxy':''}) as ydl:
+with yt_dlp.YoutubeDL({'quiet':True,'noprogress':True,'retries':0,'continuedl':False,'proxy':''}) as ydl:
     result = HttpFD(ydl,ydl.params).download(sys.argv[2], {'url':sys.argv[1], 'ext':'bin', 'http_headers':{}})
     raise SystemExit(0 if result[0] else 1)
 """
@@ -53,10 +54,13 @@ with yt_dlp.YoutubeDL({'quiet':True,'noprogress':True,'retries':0,'continuedl':T
         assert first_run.returncode != 0
         part = tmp_path / "media.bin.part"
         assert 0 < part.stat().st_size < len(payload)
+        from media_loader.task import clear_previous_download
+
+        clear_previous_download(tmp_path)
         second_run = subprocess.run(args, capture_output=True, timeout=20, check=False)
         assert second_run.returncode == 0, second_run.stderr.decode(errors="replace")
         assert hashlib.sha256(output.read_bytes()).digest() == hashlib.sha256(payload).digest()
-        assert any(value and int(value.split("=")[1].split("-")[0]) > 0 for value in ranges)
+        assert ranges == [None, None]
         assert not part.exists()
     finally:
         server.shutdown()

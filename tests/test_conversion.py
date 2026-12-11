@@ -70,6 +70,7 @@ def test_real_local_conversion(tmp_path, with_audio):
         from media_loader.artifact import inspect_artifact
 
         assert inspect_artifact(tmp_path / "media.mp3")["audio_codec"] == "mp3"
+        assert source.exists()
     else:
         with pytest.raises(subprocess.CalledProcessError):
             execute(spec)
@@ -112,6 +113,7 @@ def test_manager_accepts_conversion_result_without_extractor_title(tmp_path):
         assert result["artifact"] == "media.mp3"
         assert (folder / "media.mp3").is_file()
         assert result["sha256"]
+        assert not (folder / "source.wav").exists()
     finally:
         store.engine.dispose()
 
@@ -131,8 +133,13 @@ def test_retry_conversion_recreates_local_input(tmp_path, state, source_exists):
         created = client.post(f"/api/library/{parent['id']}/audio").json()
         job_id = created["id"]
         folder = tmp_path / "jobs" / job_id
-        shutil.rmtree(folder)
-        store.update(job_id, state=state)
+        if state == "cancelled":
+            assert client.post(f"/api/jobs/{job_id}/cancel").is_success
+            assert not folder.exists()
+            assert source.is_file()
+        else:
+            shutil.rmtree(folder)
+            store.update(job_id, state=state)
         if not source_exists:
             source.unlink()
         response = client.post(f"/api/jobs/{job_id}/retry")
@@ -144,3 +151,25 @@ def test_retry_conversion_recreates_local_input(tmp_path, state, source_exists):
             assert (folder / job["details"]["conversion_input"]).read_bytes() == b"source fixture"
         else:
             assert store.get(job_id)["state"] == state
+
+
+def test_conversion_insert_failure_leaves_no_queued_job(tmp_path):
+    settings = Settings(data_dir=tmp_path, auth_token="synthetic-token-at-least-24-chars")
+    app = create_app(settings, run_manager=False)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.post("/api/login", json={"token": settings.auth_token.get_secret_value()})
+        store = app.state.store
+        parent = store.create("download", "https://example.org/synthetic")
+        source = tmp_path / "jobs" / parent["id"] / "media.mp4"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"source fixture")
+        store.update(parent["id"], state="completed", artifact=source.name)
+        with store.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TRIGGER reject_job BEFORE INSERT ON jobs "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END"
+            )
+        assert client.post(f"/api/library/{parent['id']}/audio").status_code == 500
+        assert [job["id"] for job in store.all()] == [parent["id"]]
+        assert list(source.parent.parent.iterdir()) == [source.parent]
+        assert source.is_file()
