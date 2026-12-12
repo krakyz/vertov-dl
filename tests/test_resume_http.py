@@ -6,8 +6,11 @@ import subprocess
 import sys
 import threading
 
+import pytest
 
-def test_http_retry_discards_unverified_bytes(tmp_path):
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_http_retry_checks_validator(tmp_path, changed):
     payload = bytes(range(256)) * 8192
     ranges = []
     first = True
@@ -20,9 +23,11 @@ def test_http_retry_discards_unverified_bytes(tmp_path):
             nonlocal first
             header = self.headers.get("Range")
             ranges.append(header)
+            if header:
+                assert self.headers.get("If-Range") == '"first"'
             offset = int(header.split("=")[1].split("-")[0]) if header else 0
             self.send_response(206 if header else 200)
-            self.send_header("ETag", '"first"' if first else '"second"')
+            self.send_header("ETag", '"first"' if first or not changed else '"second"')
             self.send_header("Content-Length", str(len(payload) - offset))
             if header:
                 self.send_header(
@@ -31,7 +36,9 @@ def test_http_retry_discards_unverified_bytes(tmp_path):
             self.end_headers()
             if first:
                 first = False
-                self.wfile.write(bytes(len(payload) // 2))
+                self.wfile.write(
+                    bytes(len(payload) // 2) if changed else payload[: len(payload) // 2]
+                )
                 self.wfile.flush()
                 self.close_connection = True
             else:
@@ -43,8 +50,11 @@ def test_http_retry_discards_unverified_bytes(tmp_path):
     output = tmp_path / "media.bin"
     code = """
 import sys,yt_dlp
+from pathlib import Path
+from media_loader.task import prepare_http_retry
 from yt_dlp.downloader.http import HttpFD
 with yt_dlp.YoutubeDL({'quiet':True,'noprogress':True,'retries':0,'continuedl':False,'proxy':''}) as ydl:
+    prepare_http_retry(ydl, {"url":sys.argv[1],"protocol":"http","ext":"bin"}, Path(sys.argv[2]).parent)
     result = HttpFD(ydl,ydl.params).download(sys.argv[2], {'url':sys.argv[1], 'ext':'bin', 'http_headers':{}})
     raise SystemExit(0 if result[0] else 1)
 """
@@ -54,13 +64,11 @@ with yt_dlp.YoutubeDL({'quiet':True,'noprogress':True,'retries':0,'continuedl':F
         assert first_run.returncode != 0
         part = tmp_path / "media.bin.part"
         assert 0 < part.stat().st_size < len(payload)
-        from media_loader.task import clear_previous_download
-
-        clear_previous_download(tmp_path)
+        offset = part.stat().st_size
         second_run = subprocess.run(args, capture_output=True, timeout=20, check=False)
         assert second_run.returncode == 0, second_run.stderr.decode(errors="replace")
         assert hashlib.sha256(output.read_bytes()).digest() == hashlib.sha256(payload).digest()
-        assert ranges == [None, None]
+        assert ranges == [None, f"bytes={offset}-"] + ([None] if changed else [])
         assert not part.exists()
     finally:
         server.shutdown()
