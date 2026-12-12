@@ -25,7 +25,9 @@ const dispatchedDownloads = new Set<string>();
 const queueEntries = new Map<string, MediaEntry>();
 const deleting = new Set<string>();
 let clearing = false;
-let currentView: 'home' | 'library' = 'home';
+const views = ['home', 'library', 'utilities', 'settings'] as const;
+type View = typeof views[number];
+let currentView: View = 'home';
 let libraryData: LibrarySnapshot | undefined;
 let libraryLoading = false;
 const libraryDeleting = new Set<string>();
@@ -47,7 +49,7 @@ function saveWorkspace() {
 }
 let preferred = 'video';
 try { preferred = localStorage.getItem('vertovdl-format') === 'audio' ? 'audio' : 'video'; } catch {}
-const auth = element<HTMLDialogElement>('auth-dialog'), settings = element<HTMLDialogElement>('settings-dialog');
+const auth = element<HTMLDialogElement>('auth-dialog');
 const feedback = (message = '') => { const el=element('feedback');el.textContent=message;el.hidden=!message; };
 let libraryToastTimer: ReturnType<typeof setTimeout> | undefined;
 const closeLibraryToast = () => { clearTimeout(libraryToastTimer);element('library-feedback').hidden=true;element('library-toast-message').textContent=''; };
@@ -471,15 +473,22 @@ element('clear-jobs').addEventListener('click',async () => {
 });
 const queue = new QueueView(element('settings-queue'), {cancel:id=>cancel(id),retry:id=>void retry(id),delete:id=>void deleteJob(id)});
 const libraryView = new LibraryView(element('library-list'), id=>void removeLibraryFile(id), ids=>void removeLibraryFiles(ids), id=>void convertLibraryAudio(id));
-function showView(view: 'home' | 'library') {
-  currentView=view;
-  element('home-view').hidden=view!=='home';element('library-view').hidden=view!=='library';
-  document.querySelector('.panel')!.classList.toggle('library-open',view==='library');
-  for (const id of ['home','library']) {
+function showView(view: View) {
+  currentView = view;
+  document.querySelector('.panel')!.classList.toggle('library-open', view === 'library');
+  for (const id of views) {
+    element(id + '-view').hidden = id !== view;
     element(id).classList.toggle('active',id===view);
     if (id===view) element(id).setAttribute('aria-current','page'); else element(id).removeAttribute('aria-current');
   }
   if (view==='library') void refreshLibrary();
+}
+for (const view of views) {
+  element(view).addEventListener('click', () => {
+    showView(view);
+    if (view === 'home') element('links-box').querySelector('input')?.focus();
+    if (view === 'settings') render();
+  });
 }
 async function refreshLibrary() {
   if (libraryLoading || !authenticated) return;
@@ -522,7 +531,6 @@ async function removeLibraryFile(id:string) {
   catch(error) { failure(error, libraryFeedback); }
   finally {libraryDeleting.delete(id);if(libraryData)libraryView.update(libraryData,libraryDeleting);}
 }
-element('library').addEventListener('click',()=>{settings.close();showView('library');});
 async function status() {
   const epoch = sessionEpoch;
   if (!authenticated) return;
@@ -566,15 +574,12 @@ element('auth-form').addEventListener('submit', async event => {
 });
 element('auth-close').addEventListener('click', () => auth.close());
 async function sessionAction() {
-  settings.close();
   if (!authenticated) { needLogin(); return; }
   try {
     await api.logout(); needLogin();
   } catch (error) { failure(error); }
 }
 for (const id of ['logout', 'settings-session']) element(id).addEventListener('click', () => void sessionAction());
-element('settings').addEventListener('click', () => { render(); settings.showModal(); });
-element('home').addEventListener('click', () => { settings.close(); showView('home'); element('links-box').querySelector('input')?.focus(); });
 element('download-form').addEventListener('submit', event => { event.preventDefault(); resolve(); });
 element('links-box').addEventListener('click', event => {
   const target = event.target;

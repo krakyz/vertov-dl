@@ -1,4 +1,4 @@
-# HTTP API vertov-dl 0.1.0-alpha.2
+# HTTP API vertov-dl 0.1.0-alpha.3
 
 Однопользовательская сессия с ключом. API под /api; /healthz публично сообщает status/version. Изменения требуют допустимого Origin; пути/исходные URL/CDN URL не выдаются. FileResponse поддерживает attachment/Range и X-Artifact-SHA256.
 
