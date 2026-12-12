@@ -1,3 +1,4 @@
+import { showTools } from './tools';
 import { reconcileChildren, frameScheduler } from './rendering';
 import { LibraryView } from './library-view';
 import { confirmDelete } from './confirm-delete';
@@ -475,6 +476,7 @@ const queue = new QueueView(element('settings-queue'), {cancel:id=>cancel(id),re
 const libraryView = new LibraryView(element('library-list'), id=>void removeLibraryFile(id), ids=>void removeLibraryFiles(ids), id=>void convertLibraryAudio(id));
 function showView(view: View) {
   currentView = view;
+  showTools(view === 'utilities' && authenticated, failure);
   document.querySelector('.panel')!.classList.toggle('library-open', view === 'library');
   for (const id of views) {
     element(id + '-view').hidden = id !== view;
@@ -563,7 +565,7 @@ async function connect() {
   try {
     await refreshJobs();
     if (epoch !== sessionEpoch) return;
-    retryConnection = false; authenticated = true; sessionUI(); subscribe(); void status(); resolve();
+    retryConnection = false; authenticated = true; showTools(currentView==='utilities', failure); sessionUI(); subscribe(); void status(); resolve();
   } finally {connecting = false;}
 }
 element('auth-form').addEventListener('submit', async event => {

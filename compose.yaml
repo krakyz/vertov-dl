@@ -9,6 +9,7 @@ services:
       MEDIA_PORT: "47831"
       MEDIA_PROXY_URL: "socks5h://127.0.0.1:20170"
       MEDIA_REQUIRE_PROXY: "true"
+      MEDIA_TOOLS_DIR: "/tools"
       MEDIA_DATA_DIR: "/data"
       MEDIA_TEMPORARY_RETENTION_HOURS: "168"
       MEDIA_TEMPORARY_MAX_BYTES: "10737418240"
@@ -19,6 +20,7 @@ services:
       - media_auth_token
     volumes:
       - media-data:/data
+      - media-tools:/tools
     user: "10001:10001"
     read_only: true
     tmpfs:
@@ -39,3 +41,4 @@ secrets:
     file: ./deploy/secrets/media_auth_token.txt
 volumes:
   media-data:
+  media-tools:

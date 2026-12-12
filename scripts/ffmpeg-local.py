@@ -16,4 +16,4 @@ else:
             guarded.extend(["-protocol_whitelist", "file,pipe,crypto"])
         guarded.append(arg)
     args = guarded
-os.execv(f"/usr/bin/{tool}", [tool, *args])
+os.execv(str(Path(os.environ.get("MEDIA_NATIVE_BIN", "/usr/bin")) / tool), [tool, *args])

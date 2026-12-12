@@ -56,6 +56,7 @@ async def stop_process(process):
 class Manager:
     def __init__(self, settings, store, guard_port, metadata_cache=None):
         self.settings, self.store, self.guard_port = settings, store, guard_port
+        self.tools = None
         self.current_ids = set()
         self.metadata_cache = metadata_cache
 
@@ -121,6 +122,9 @@ class Manager:
                     for job in reversed(candidates)
                     if job["state"] == "queued" and job["id"] not in self.current_ids
                 ]
+                if self.tools and not self.tools.environment():
+                    await asyncio.sleep(1)
+                    continue
                 for job in queued:
                     kind = job["kind"]
                     limit = 2 if kind == "probe" else 1
@@ -204,6 +208,7 @@ class Manager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=os.name == "posix",
+                env=self.tools.environment() if self.tools else None,
                 limit=262144,
             )
 

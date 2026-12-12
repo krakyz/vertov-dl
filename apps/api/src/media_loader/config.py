@@ -8,6 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MEDIA_", hide_input_in_errors=True)
 
+    tools_dir: Path | None = None
     host: str = "127.0.0.1"
     port: int = 47831
     data_dir: Path = Path(".data")

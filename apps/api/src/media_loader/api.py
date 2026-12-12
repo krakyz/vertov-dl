@@ -90,6 +90,7 @@ def create_app(settings: Settings, *, run_manager=True):
     sessions = {}
     gateway = Gateway(settings.proxy_url)
     manager = None
+    tools = None
 
     def authenticated(request: Request):
         token = request.cookies.get("media_session", "")
@@ -98,21 +99,33 @@ def create_app(settings: Settings, *, run_manager=True):
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal manager
+        nonlocal manager, tools
+        schedule = None
         task = None
         enrichment = None
         if run_manager:
             port = await gateway.start(settings.guard_port)
             manager = Manager(settings, store, port, metadata_cache)
+            if settings.tools_dir:
+                from .tools import Tools
+
+                tools = Tools(settings.tools_dir, port, metadata_cache)
+                manager.tools = tools
+                schedule = asyncio.create_task(tools.schedule())
             manager.recover()
             task = asyncio.create_task(manager.run())
             app.state.scheduler = task
             from .artifact import enrich_library
 
-            enrichment = asyncio.create_task(enrich_library(settings, store))
+            enrichment = asyncio.create_task(enrich_library(settings, store, tools))
         try:
             yield
         finally:
+            if schedule:
+                schedule.cancel()
+                if tools.task:
+                    tools.task.cancel()
+                await asyncio.gather(schedule, return_exceptions=True)
             if enrichment:
                 enrichment.cancel()
                 await asyncio.gather(enrichment, return_exceptions=True)
@@ -300,6 +313,27 @@ def create_app(settings: Settings, *, run_manager=True):
         return public_job(created)
 
     auth = [Depends(authenticated)]
+
+    @app.get("/api/tools", dependencies=auth)
+    async def tools_status():
+        if not tools:
+            raise HTTPException(503, "Менеджер доступен при подключённом томе /tools")
+        return tools.snapshot()
+
+    @app.post("/api/tools/{name}/{action}", dependencies=auth, status_code=202)
+    async def tools_action(
+        name: Literal["all", "yt-dlp", "deno", "ffmpeg"],
+        action: Literal["check", "install", "toggle", "rollback"],
+    ):
+        if not tools:
+            raise HTTPException(503, "Том утилит не подключён")
+        if name == "all" and action != "check":
+            raise HTTPException(422, "Выберите утилиту")
+        if action == "rollback" and not tools.state.get(name, {}).get("previous"):
+            raise HTTPException(409, "Нет предыдущей версии")
+        if not tools.start(action, None if name == "all" else name):
+            raise HTTPException(409, "Дождитесь завершения операции")
+        return tools.snapshot()
 
     @app.get("/api/status", dependencies=auth)
     async def status():

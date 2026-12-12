@@ -62,11 +62,14 @@ def inspect_artifact(path: Path):
         raise ValueError("Cannot inspect final artifact") from error
 
 
-async def enrich_library(settings, store):
+async def enrich_library(settings, store, tools=None):
     from .manager import stop_process
 
     attempts = {}
     while True:
+        if tools and not tools.environment():
+            await asyncio.sleep(2)
+            continue
         candidates = store.all({"completed"})
         live = {
             job["id"]
@@ -101,6 +104,7 @@ async def enrich_library(settings, store):
                     "-m",
                     "media_loader.artifact",
                     str(path),
+                    env=tools.environment() if tools else None,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                     start_new_session=os.name == "posix",

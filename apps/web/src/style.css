@@ -360,3 +360,15 @@ button.thumbnail{padding:0;border:0;cursor:zoom-in}button.thumbnail:disabled{opa
   #settings-view { padding-inline: 2px; }
 }
 #utilities-view { width: 100%; height: 100%; }
+#utilities-view { max-width: 760px; overflow-y: auto; padding-inline: 4px; }
+#utilities-view header, #tools-list article, .tool-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+}
+#utilities-view h2 { margin: 0; font-size: 24px; }
+#tools-list article { padding: 22px 0; border-top: 1px solid #414144; }
+#tools-list h3 { font-size: 16px; margin: 0; }
+#tools-list p { margin: 6px 0 0; }
+#tools-status { min-height: 18px; margin: 12px 0; }
+#tools-status, .tool-actions label { color: #bbb; }
+.tool-actions input { accent-color: #ff9f0a; vertical-align: middle; }
+.tool-update, #tools-list .working h3 { color: #ffad32; }

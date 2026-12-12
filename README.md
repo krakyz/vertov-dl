@@ -67,3 +67,7 @@ pytest -q
 - [Roadmap](docs/roadmap.md), [план выпуска](docs/release-checklist.md), [изменения](CHANGELOG.md)
 
 Исходный код: **Mozilla Public License 2.0**, см. [LICENSE](LICENSE) и [NOTICE](NOTICE.md). Сторонние компоненты и иконки сохраняют собственные лицензии: [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md).
+
+## Утилиты
+
+При первом старте Compose создаёт тома /data и /tools. Откройте «Утилиты», чтобы проверить готовность. До установки всех комплектов очередь ожидает. Для установки необходим доступ через SOCKS5 к PyPI, GitHub и хостам загрузки релизов. [Порядок обновления](docs/installation.md).
