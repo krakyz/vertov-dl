@@ -24,7 +24,9 @@ class TemporaryFiles:
 
     def enforce(self, now=None):
         now = time.time() if now is None else now
-        jobs = self.store.all()
+        jobs = self.store.all(
+            {"failed", "cancelled", "queued", "probing", "processing", "downloading"}
+        )
         root = (self.settings.data_dir / "jobs").resolve()
         candidates = []
         total = 0

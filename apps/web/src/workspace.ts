@@ -5,8 +5,25 @@ export type Workspace = {
   pendingDownloads: string[]; dispatchedDownloads: string[];
 };
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
+export function writeWorkspace(data: Workspace, activeIds: Set<string>): string {
+  const current = new Set([...data.values, ...data.savedBatch]);
+  const relevant = (entry: Workspace['entries'][number]) => current.has(entry.url) || activeIds.has(entry.downloadId || '') || activeIds.has(entry.probeId || '');
+  const entries = data.entries.slice().reverse().sort((a,b) => Number(relevant(b)) - Number(relevant(a)));
+  const result = {...data, entries: [] as Workspace['entries'], dispatchedDownloads: data.dispatchedDownloads.slice(-1000), pendingDownloads: data.pendingDownloads.slice(-1000)};
+  // Keep current input even when escaped drafts alone fill the storage budget.
+  while (JSON.stringify(result).length > 256000 && result.dispatchedDownloads.length) result.dispatchedDownloads.splice(0,100);
+  while (JSON.stringify(result).length > 256000 && result.savedBatch.length) result.savedBatch = result.savedBatch.slice(0,-1);
+  let size = JSON.stringify(result).length;
+  for (const entry of entries) {
+    const cost = JSON.stringify(entry).length + 1;
+    if (result.entries.length >= 1000 || size + cost > 256000) break;
+    result.entries.push(entry);
+    size += cost;
+  }
+  return JSON.stringify(result);
+}
 export function readWorkspace(raw: string | null): Workspace | undefined {
-  if (!raw || raw.length > 256000) return;
+  if (!raw || raw.length > 1024000) return;
   try {
     const data = JSON.parse(raw);
     if (data.version !== 1 || !Array.isArray(data.values) || !Array.isArray(data.entries)) return;

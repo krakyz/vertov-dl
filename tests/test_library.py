@@ -96,3 +96,14 @@ def test_active_file_delivery_defers_ttl_and_manual_removal(tmp_path):
     library.enforce()
     assert not folder.exists() and store.get(job_id)["state"] == "expired"
     store.engine.dispose()
+
+
+def test_cleanup_reconciles_missing_artifact(tmp_path):
+    settings = Settings(data_dir=tmp_path, auth_token=TOKEN)
+    store = Store(tmp_path)
+    job_id, folder = media(store, tmp_path, 10, time.time())
+    (folder / "media.mp4").unlink()
+    library = Library(settings, store)
+    library.enforce()
+    assert store.get(job_id)["state"] == "expired"
+    assert library.remove(job_id)

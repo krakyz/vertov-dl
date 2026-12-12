@@ -187,3 +187,61 @@ def test_cancelled_download_retry_keeps_id(client):
     response = client.post(f"/api/jobs/{old['id']}/retry")
     assert response.status_code == 202
     assert response.json()["id"] == old["id"]
+
+
+def test_full_history_allows_download_to_replace_visible_probe(tmp_path):
+    app = create_app(Settings(data_dir=tmp_path, auth_token=TOKEN, max_jobs=1), run_manager=False)
+    with TestClient(app) as client:
+        login(client)
+        store = app.state.store
+        probe = store.create("probe", "https://example.org/video")
+        store.update(probe["id"], state="completed", details={"formats": []})
+        response = client.post("/api/downloads", json={"probe_id": probe["id"]})
+        assert response.status_code == 202
+        assert [job["id"] for job in store.visible()] == [response.json()["id"]]
+        assert client.post("/api/downloads", json={"probe_id": probe["id"]}).status_code == 409
+
+
+def test_sessions_revoked_independently(client):
+    login(client)
+    first = client.cookies.get("media_session")
+    login(client)
+    second = client.cookies.get("media_session")
+    assert first != second
+    assert client.post("/api/logout").is_success
+    client.cookies.set("media_session", second)
+    assert client.get("/api/jobs").status_code == 401
+    client.cookies.set("media_session", first)
+    assert client.get("/api/jobs").is_success
+
+
+def test_full_queue_failed_probe_retry(tmp_path):
+    app = create_app(Settings(data_dir=tmp_path, auth_token=TOKEN, max_jobs=1), run_manager=False)
+    with TestClient(app) as client:
+        login(client)
+        store = app.state.store
+        job = store.create("probe", "https://example.org/test")
+        store.update(job["id"], state="failed")
+        assert client.post(f"/api/jobs/{job['id']}/retry").status_code == 409
+        assert len(store.visible()) == 1
+
+
+def test_busy_writer_returns_redacted_503(client):
+    import traceback
+
+    from sqlalchemy.exc import OperationalError
+
+    login(client)
+    store = client.app.state.store
+    marker = "synthetic-query-marker"
+    source = "https://example.org/video?key=" + marker
+    with store.engine.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+        with pytest.raises(OperationalError) as exc:
+            store.create("probe", source)
+        assert marker not in "".join(traceback.format_exception(exc.value))
+        before = time.monotonic()
+        response = client.post("/api/probes", json={"url": source})
+        assert response.status_code == 503 and marker not in response.text
+        assert client.get("/healthz").is_success and time.monotonic() - before < 1
+    assert client.post("/api/probes", json={"url": source}).status_code == 202

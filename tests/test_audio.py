@@ -108,17 +108,13 @@ def test_real_ffmpeg_extracts_mp3(tmp_path):
     assert json.loads(result.stdout)["streams"] == [{"codec_name": "mp3", "codec_type": "audio"}]
 
 
-def test_resume_keeps_matching_parts_and_discards_changed_selection(tmp_path):
-    first = {"format_id": "140", "ext": "m4a"}
-    task.prepare_selection(tmp_path, first)
+def test_retry_discards_unverified_download_parts(tmp_path):
     part = tmp_path / "media.m4a.part"
     fragment = tmp_path / "media.m4a.ytdl"
     part.write_bytes(b"partial")
     fragment.write_bytes(b"fragment state")
-    task.prepare_selection(tmp_path, first)
-    assert part.exists() and fragment.exists()
     unrelated = tmp_path / "thumbnail.img"
     unrelated.write_bytes(b"preview")
-    task.prepare_selection(tmp_path, {"format_id": "251", "ext": "webm"})
+    task.clear_previous_download(tmp_path)
     assert not part.exists() and not fragment.exists()
     assert unrelated.exists()

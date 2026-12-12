@@ -1,43 +1,54 @@
 import asyncio
 import json
+import logging
 import os
 import shutil
 import signal
 import sys
 import time
 
+from sqlalchemy.exc import OperationalError
+
 from .library import Library
-from .store import public_job
 from .temporary import TemporaryFiles
 
 ACTIVE = {"queued", "probing", "downloading", "processing"}
 
 
 async def stop_process(process):
+    if os.name == "posix":
+        # Workers start a new session, so their PID is also their PGID.
+        pgid = process.pid
+        if pgid <= 1 or pgid == os.getpgrp():
+            raise ValueError("Unsafe worker process group")
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                os.killpg(pgid, 0)
+                await asyncio.sleep(0.05)
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await process.wait()
+        return
+
     if process.returncode is not None:
         return
     try:
-        if os.name == "posix":
-            os.killpg(process.pid, signal.SIGTERM)
-        else:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/PID",
-                str(process.pid),
-                "/T",
-                "/F",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await killer.wait()
+        killer = await asyncio.create_subprocess_exec(
+            "taskkill",
+            "/PID",
+            str(process.pid),
+            "/T",
+            "/F",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await killer.wait()
         await asyncio.wait_for(process.wait(), 5)
     except (TimeoutError, ProcessLookupError):
-        if os.name == "posix":
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        elif process.returncode is None:
+        if process.returncode is None:
             process.kill()
         await process.wait()
 
@@ -45,7 +56,6 @@ async def stop_process(process):
 class Manager:
     def __init__(self, settings, store, guard_port, metadata_cache=None):
         self.settings, self.store, self.guard_port = settings, store, guard_port
-        self.stopping = False
         self.current_ids = set()
         self.metadata_cache = metadata_cache
 
@@ -70,18 +80,45 @@ class Manager:
                 self.current_ids.discard(job["id"])
 
         try:
-            while not self.stopping:
+            while True:
                 if time.monotonic() - last_cleanup >= 5:
-                    self.expire()
+                    try:
+                        self.expire()
+                    except OperationalError:
+                        await asyncio.sleep(0.5)
+                        continue
                     last_cleanup = time.monotonic()
                 for job_id in list(tasks):
                     task, _ = tasks[job_id]
                     if task.done():
-                        await task
-                        del tasks[job_id]
+                        try:
+                            await task
+                        except Exception:
+                            logging.getLogger(__name__).exception(
+                                "Task %s failed unexpectedly", job_id
+                            )
+                            try:
+                                if self.store.get(job_id)["state"] in ACTIVE:
+                                    self.store.update(
+                                        job_id,
+                                        state="failed",
+                                        error_code="worker",
+                                        message="Не удалось завершить обработку.",
+                                    )
+                            except Exception:
+                                logging.getLogger(__name__).exception(
+                                    "Could not record task failure"
+                                )
+                        finally:
+                            del tasks[job_id]
+                try:
+                    candidates = self.store.all({"queued"})
+                except OperationalError:
+                    await asyncio.sleep(0.5)
+                    continue
                 queued = [
                     job
-                    for job in reversed(self.store.all())
+                    for job in reversed(candidates)
                     if job["state"] == "queued" and job["id"] not in self.current_ids
                 ]
                 for job in queued:
@@ -102,7 +139,7 @@ class Manager:
         Library(self.settings, self.store).enforce()
         TemporaryFiles(self.settings, self.store).enforce()
         cutoff = time.time() - self.settings.retention_hours * 3600
-        for job in self.store.all():
+        for job in self.store.all({"failed", "completed", "cancelled"}):
             if job["kind"] == "download" and job["state"] == "completed" and job["artifact"]:
                 continue  # Library owns media expiry and retries failed filesystem removals.
             if (
@@ -120,29 +157,42 @@ class Manager:
 
     async def execute(self, job):
         job_id = job["id"]
+        if not self.store.claim(job_id):
+            return
         directory = (self.settings.data_dir / "jobs" / job_id).resolve()
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # Failed downloads resume in their existing directory; probes are new jobs.
-        spec = {
-            "kind": job["kind"],
-            "url": job["source"],
-            "preset": job["preset"],
-            "directory": str(directory),
-            "max_bytes": self.settings.max_file_bytes,
-            "proxy": f"socks5h://127.0.0.1:{self.guard_port}",
-            "use_cookies": (self.settings.data_dir / "secrets" / "cookies.enc").is_file(),
-        }
-        conversion_input = (job.get("details") or {}).get("conversion_input")
-        if conversion_input:
-            spec["conversion_input"] = conversion_input
-        spec_path, result_path = directory / "spec.json", directory / "result.json"
-        spec_path.write_text(json.dumps(spec), encoding="utf-8")
-        self.store.patch_details(
-            job_id, {"queue_seconds": round(max(0, time.time() - job["created"]), 3)}
-        )
-        self.store.update(job_id, state="probing", message="Получение данных через прокси")
         process = None
+        conversion_input = None
+        spec_path = directory / "spec.json"
         try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # Retries use the existing task directory; the worker discards unverified media.
+            spec = {
+                "kind": job["kind"],
+                "url": job["source"],
+                "preset": job["preset"],
+                "directory": str(directory),
+                "max_bytes": self.settings.max_file_bytes,
+                "proxy": f"socks5h://127.0.0.1:{self.guard_port}",
+                "use_cookies": (self.settings.data_dir / "secrets" / "cookies.enc").is_file(),
+            }
+            conversion_input = (job.get("details") or {}).get("conversion_input")
+            if conversion_input:
+                spec["conversion_input"] = conversion_input
+            spec_path, result_path = directory / "spec.json", directory / "result.json"
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            self.store.patch_details(
+                job_id,
+                {
+                    "queue_seconds": round(
+                        max(
+                            0,
+                            time.time()
+                            - ((job.get("details") or {}).get("queued_at") or job["created"]),
+                        ),
+                        3,
+                    )
+                },
+            )
             if shutil.disk_usage(directory).free < self.settings.reserve_bytes:
                 raise ValueError("disk")
             process = await asyncio.create_subprocess_exec(
@@ -186,7 +236,6 @@ class Manager:
             try:
                 while process.returncode is None:
                     if self.store.get(job_id)["state"] == "cancelled":
-                        await stop_process(process)
                         return
                     if time.monotonic() > deadline:
                         raise ValueError("timeout")
@@ -201,6 +250,8 @@ class Manager:
             finally:
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)
+            if self.store.get(job_id)["state"] == "cancelled":
+                return
             if self.store.get(job_id)["state"] == "completed" and (
                 process.returncode != 0 or not result_path.exists()
             ):
@@ -245,7 +296,7 @@ class Manager:
                 if self.metadata_cache:
                     self.metadata_cache.put(self.store.get(job_id))
         except asyncio.CancelledError:
-            if self.store.get(job_id)["state"] == "completed":
+            if self.store.get(job_id)["state"] in {"completed", "cancelled"}:
                 raise
             self.store.update(
                 job_id,
@@ -255,22 +306,25 @@ class Manager:
             )
             raise
         except (OSError, ValueError, KeyError) as error:
-            if self.store.get(job_id)["state"] == "completed":
+            if self.store.get(job_id)["state"] in {"completed", "cancelled"}:
                 return
             reason = str(error) if isinstance(error, ValueError) else "worker"
             code, message = {
                 "disk": ("disk_limit", "Недостаточно места или превышен лимит временных файлов."),
                 "timeout": (
                     "timeout",
-                    "Превышено время выполнения задачи. Можно продолжить загрузку.",
+                    "Превышено время выполнения задачи. Можно повторить загрузку.",
                 ),
             }.get(reason, ("worker", "Не удалось завершить обработку. Можно повторить задачу."))
             self.store.update(job_id, state="failed", error_code=code, message=message)
         finally:
             if process:
                 await stop_process(process)
-            spec_path.unlink(missing_ok=True)
+            if spec_path.is_file():
+                spec_path.unlink(missing_ok=True)
             current = self.store.get(job_id)
+            if current["state"] == "completed" and conversion_input:
+                (directory / conversion_input).unlink(missing_ok=True)
             if current["state"] != "completed" and not (
                 current["kind"] == "download" and current["state"] == "failed"
             ):
@@ -303,6 +357,3 @@ class Manager:
                     )
                 except OSError:
                     pass
-
-    def snapshot(self):
-        return [public_job(job) for job in self.store.visible()]

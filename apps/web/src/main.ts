@@ -1,11 +1,11 @@
 import { reconcileChildren, frameScheduler } from './rendering';
 import { LibraryView } from './library-view';
 import { confirmDelete } from './confirm-delete';
-import { WORKSPACE_KEY, readWorkspace } from './workspace';
+import { WORKSPACE_KEY, readWorkspace, writeWorkspace } from './workspace';
 import { bindCookieDrop } from './cookie-drop';
 import { cookieStatusView } from './cookie-status';
 import { AutoDownload } from './auto-download';
-import { api, ApiError } from './api';
+import { api, ApiError, invalidateRequests, StaleRequest } from './api';
 import { element, node, query } from './dom';
 import { MAX_LINKS, active, batchRows, bytes, normalizeLink, pasteRows } from './model';
 import type { CookieStatus, Job, LibrarySnapshot, MediaEntry, Runtime } from './model';
@@ -13,6 +13,8 @@ import { MediaCard, QueueView } from './view';
 
 let values = [''], savedBatch: string[] = [], batch = false, advanced = false, authenticated = false;
 let jobs = new Map<string, Job>(), runtime: Runtime | null = null, events: EventSource | null = null;
+let sessionEpoch = 0, snapshotRevision = 0;
+let retryConnection = true, connecting = false;
 let timer: ReturnType<typeof setTimeout>;
 let cookieBusy = false;
 let cookieStatusFresh = false;
@@ -38,10 +40,10 @@ if (restored) {
   for (const id of restored.pendingDownloads) autoDownload.watch(id);
 }
 function saveWorkspace() {
-  try { localStorage.setItem(WORKSPACE_KEY, JSON.stringify({version:1, values, savedBatch, batch, advanced,
+  try { localStorage.setItem(WORKSPACE_KEY, writeWorkspace({version:1, values, savedBatch, batch, advanced,
     quality: element<HTMLSelectElement>('quality').value,
     entries: [...entries.values()].map(({url,probeId,downloadId}) => ({url,probeId,downloadId})),
-    pendingDownloads: autoDownload.snapshot(), dispatchedDownloads:[...dispatchedDownloads].slice(-1000)})); } catch {}
+    pendingDownloads: [...new Set([...autoDownload.snapshot(),...deliveriesInFlight])], dispatchedDownloads:[...dispatchedDownloads].slice(-1000)},new Set([...jobs.values()].filter(active).map(job=>job.id)))); } catch {}
 }
 let preferred = 'video';
 try { preferred = localStorage.getItem('vertovdl-format') === 'audio' ? 'audio' : 'video'; } catch {}
@@ -116,8 +118,23 @@ async function importCookieFile(file: File) {
   } catch (error) { cookieFeedback((error as Error).message, true); if (error instanceof ApiError && error.status === 401) needLogin(); }
   finally { cookieBusy = false; renderCookies(runtime?.cookies); element<HTMLInputElement>('cookies-file').value = ''; }
 }
-function needLogin() { serverStatus('Требуется вход', 'neutral'); authenticated = false; events?.close(); events = null; sessionUI(); if (!auth.open) auth.showModal(); }
+function clearSession() {
+    events?.close(); events = null; authenticated = false; runtime = null;
+    clearTimeout(timer); savedBatch = [];
+    autoDownload.clear(); deliveriesInFlight.clear(); dispatchedDownloads.clear(); queueEntries.clear(); libraryData=undefined;libraryLoading=false;libraryView.reset(); removedLibraryFiles.clear(); libraryDeleting.clear();showView('home');
+    jobs.clear(); entries.clear(); for (const card of cards.values()) card.dispose(); cards.clear(); values = ['']; rows(); render(); sessionUI();
+    serverStatus('Требуется вход', 'neutral'); element('cookie-lifetime').textContent = 'Нет данных'; feedback(); libraryFeedback();
+}
+function needLogin() {
+  invalidateRequests();
+  ++sessionEpoch;
+  ++snapshotRevision;
+  retryConnection = false;
+  clearSession();
+  if (!auth.open) auth.showModal();
+}
 function failure(error: unknown, report = feedback) {
+  if(error instanceof StaleRequest) return;
   if (error instanceof ApiError && error.status === 0) { serverStatus('Нет подключения', 'error'); cookieStatusFresh = false; renderCookies(runtime?.cookies); }
   if (error instanceof ApiError && error.status === 401) needLogin();
   report(error instanceof Error ? error.message : 'Не удалось выполнить запрос.');
@@ -212,7 +229,26 @@ function renderNow() {
   queue.update([...jobs.values()].sort((a, b) => b.created - a.created));
   saveWorkspace();
 }
-function deliverFile(job: Job) {
+const deliveriesInFlight = new Set<string>();
+async function deliverFile(job: Job) {
+  if (deliveriesInFlight.has(job.id)) return;
+  const epoch = sessionEpoch;
+  deliveriesInFlight.add(job.id);
+  try {
+    await navigator.locks.request(`vertov-dl-delivery-${job.id}`, () => {
+      if (epoch !== sessionEpoch) return;
+      const key = 'vertov-dl-delivered-' + job.id + '-' + (job.details?.queued_at ?? job.created);
+      if (localStorage.getItem(key) === '1') {dispatchedDownloads.add(job.id);return;}
+      dispatchFile(job);
+      localStorage.setItem(key, '1');
+    });
+  } catch (error) {
+    if (epoch === sessionEpoch) {autoDownload.watch(job.id); failure(error);}
+  } finally {
+    if (epoch === sessionEpoch) {deliveriesInFlight.delete(job.id);saveWorkspace();}
+  }
+}
+function dispatchFile(job: Job) {
   const link=document.createElement('a');link.href=`/api/jobs/${encodeURIComponent(job.id)}/file`;
   link.download='';link.hidden=true;document.body.append(link);
   try {saveWorkspace();link.click();dispatchedDownloads.add(job.id);saveWorkspace();}
@@ -224,18 +260,20 @@ function rememberJob(job: Job) {
   if (!latest || latest.updated <= job.updated) jobs.set(job.id, job);
 }
 async function probe(entry: MediaEntry, force = false) {
+  const epoch = sessionEpoch;
   if (entry.pending) return;
   if (!authenticated) { needLogin(); return; }
   entry.pending = true; entry.error = undefined; render();
   try { const previousKey = entry.probeId ? `job:${entry.probeId}` : `draft:${entry.url}`;
     const job = await api.probe(entry.url,force);
+    if (epoch !== sessionEpoch) return;
     const previousCard = cards.get(previousKey);
     if (previousCard && !cards.has(`job:${job.id}`)) { cards.delete(previousKey); cards.set(`job:${job.id}`, previousCard); }
     queueEntries.set(job.id,entry);
     entry.probeId = job.id; entry.downloadId = undefined;
     const linked=entries.get(entry.url); if (linked) { linked.probeId=job.id; linked.downloadId=undefined; } rememberJob(job); }
-  catch (error) { entry.error = error instanceof Error ? error.message : 'Ошибка запроса'; failure(error); }
-  finally { entry.pending = false; render(); }
+  catch (error) { if (epoch !== sessionEpoch) return; entry.error = error instanceof Error ? error.message : 'Ошибка запроса'; failure(error); }
+  finally { if (epoch === sessionEpoch) {entry.pending = false; render();} }
 }
 function resolve() {
   feedback();
@@ -246,8 +284,13 @@ function resolve() {
     if (!value.trim()) return;
     try {
       const url = normalizeLink(value);
-      if (!entries.has(url)) { const entry = { url, pending: false }; entries.set(url, entry); void probe(entry); }
-      else if (!entries.get(url)!.probeId && !entries.get(url)!.pending && !entries.get(url)!.error) void probe(entries.get(url)!);
+      const entry = entries.get(url) ?? { url, pending: false };
+      entries.set(url, entry);
+      if (entry.pending || entry.sending || entry.error) return;
+      if (jobs.has(entry.probeId || '') || jobs.has(entry.downloadId || '')) return;
+      entry.probeId = undefined;
+      entry.downloadId = undefined;
+      void probe(entry);
     } catch (error) { input?.setAttribute('aria-invalid', 'true'); errors.push(`${index + 1}: ${(error as Error).message}`); }
   });
   if (errors.length) feedback(errors.join(' '));
@@ -260,7 +303,7 @@ function rows(focus?: number) {
   box.replaceChildren(...values.map((value, index) => {
     const row = element<HTMLTemplateElement>('link-row-template').content.firstElementChild!.cloneNode(true) as HTMLElement;
     const input = query<HTMLInputElement>(row, 'input'), clear = query<HTMLButtonElement>(row, '.clear'), paste = query<HTMLButtonElement>(row, '.paste');
-    input.value = value; input.setAttribute('aria-label', batch ? `Ссылка ${index + 1}` : 'Ссылка на медиа');
+    input.maxLength = 4096; input.value = value; input.setAttribute('aria-label', batch ? `Ссылка ${index + 1}` : 'Ссылка на медиа');
     const emptyTail = batch && index === values.length - 1;
     row.classList.toggle('empty-row', emptyTail);
     if (emptyTail) {
@@ -305,13 +348,28 @@ function rows(focus?: number) {
   }));
   if (focus !== undefined) box.querySelectorAll('input')[Math.min(focus, values.length - 1)]?.focus();
 }
+async function afterCancellation<T>(action: () => Promise<T>): Promise<T> {
+  const epoch = sessionEpoch;
+  const deadline = performance.now() + 5000;
+  while (true) {
+    if (epoch !== sessionEpoch) throw new DOMException('Сессия завершена', 'AbortError');
+    try { return await action(); }
+    catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 409 ||
+          error.message !== 'Подождите завершения отмены' || performance.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+}
+
 async function download(entry: MediaEntry, kind: 'video' | 'audio', id: string) {
+  const epoch = sessionEpoch;
   if (!entry.probeId || entry.sending) return;
   entry.sendingKind=kind==='audio' || (id && jobs.get(entry.probeId || '')?.details?.formats?.find(format=>format.id===id)?.vcodec==='none') ? 'audio' : 'video'; entry.sending = true; entry.error = undefined; render();
   const selection = kind === 'video' && advanced && runtime?.capabilities.exact_formats && id
     ? { format_id: id } : { preset: kind === 'audio' ? 'audio' : element<HTMLSelectElement>('quality').value };
   try { const stopped = entry.downloadId && jobs.get(entry.downloadId)?.state === 'cancelled' ? entry.downloadId : undefined;
-    const job = await api.download(entry.probeId, selection, stopped); entry.downloadId = job.id;
+    const job = await afterCancellation(() => api.download(entry.probeId!, selection, stopped)); if(epoch !== sessionEpoch) return; entry.downloadId = job.id;
     const previousCard = cards.get(`job:${entry.probeId}`);
     if (previousCard && !cards.has(`job:${job.id}`)) {
       cards.delete(`job:${entry.probeId}`);
@@ -319,10 +377,15 @@ async function download(entry: MediaEntry, kind: 'video' | 'audio', id: string) 
     }
     queueEntries.set(job.id, entry);
     jobs.delete(entry.probeId); const linked=entries.get(entry.url); if (linked) linked.downloadId=job.id; autoDownload.watch(job.id); rememberJob(job); }
-  catch (error) { entry.error = (error as Error).message; failure(error); }
+  catch (error) { if (epoch !== sessionEpoch) return; entry.error = (error as Error).message; failure(error); }
   finally { entry.sending = false; render(); }
 }
-async function refreshJobs() { jobs = new Map((await api.jobs()).map(job => [job.id, job])); render(); }
+async function refreshJobs() {
+  const revision = ++snapshotRevision;
+  const list = await api.jobs();
+  if (revision !== snapshotRevision) return;
+  jobs = new Map(list.map(job => [job.id, job])); render();
+}
 async function cancel(id: string) {
   const metadata = jobs.get(id)?.kind === 'probe';
   const card = cards.get(`job:${id}`);
@@ -339,17 +402,7 @@ async function cancel(id: string) {
         ], {duration:260,easing:'cubic-bezier(.2,.7,.2,1)',fill:'forwards'});
       }
       card?.root.classList.add('removing');
-      // The server can still be terminating the probe subprocess after cancel returns.
-      const dismiss = async () => {
-        for (let attempt=0;;attempt++) {
-          try { await api.delete(id); return; }
-          catch (error) {
-            if (!(error instanceof ApiError) || error.status!==409 || attempt>=19) throw error;
-            await new Promise(resolve=>setTimeout(resolve,250));
-          }
-        }
-      };
-      await Promise.all([dismiss(), motion?.finished.catch(()=>{})]);
+      await Promise.all([afterCancellation(() => api.delete(id)), motion?.finished.catch(()=>{})]);
       forgetJob(id); rows(); render();
     }
     await refreshJobs();
@@ -358,8 +411,10 @@ async function cancel(id: string) {
   }
 }
 async function retry(id: string) {
+  const epoch = sessionEpoch;
   try {
     const job = await api.retry(id);
+    if(epoch !== sessionEpoch) return;
     if (job.kind === 'download') autoDownload.watch(job.id);
     rememberJob(job);
     for (const entry of entries.values()) {
@@ -371,21 +426,32 @@ async function retry(id: string) {
   } catch (error) { failure(error); }
 }
 function forgetJob(id: string) {
+  const hiddenUrls = new Set<string>();
+  const queuedUrl = queueEntries.get(id)?.url;
+  if (queuedUrl) hiddenUrls.add(queuedUrl);
   dispatchedDownloads.delete(id); jobs.delete(id); queueEntries.delete(id); autoDownload.forget(id);
-  for (const [url,entry] of entries) {
+  for (const [url, entry] of entries) {
     if (entry.probeId === id) {
       entries.delete(url);
-      values = values.filter(value => { try { return normalizeLink(value) !== url; } catch { return true; } });
-      savedBatch = savedBatch.filter(value => { try { return normalizeLink(value) !== url; } catch { return true; } });
-    } else if (entry.downloadId === id) entry.downloadId = undefined;
+      hiddenUrls.add(url);
+    } else if (entry.downloadId === id) {
+      entry.downloadId = undefined;
+      hiddenUrls.add(url);
+    }
   }
+  const keepLink = (value: string) => {
+    try { return !hiddenUrls.has(normalizeLink(value)); }
+    catch { return true; }
+  };
+  values = values.filter(keepLink);
+  savedBatch = savedBatch.filter(keepLink);
   if (!values.length) values=[''];
 }
 async function deleteJob(id: string) {
   if (!runtime?.capabilities.queue_archive) { feedback('Ожидается обновление сервера для безопасной очистки списка.'); return; }
-  if (deleting.has(id) || clearing || !await confirmDelete(jobs.get(id)?.kind==='download' && jobs.get(id)?.state==='failed' ? 'Удалить загрузку и все её временные файлы? Продолжить её будет невозможно.' : 'Убрать запись из списка задач? Готовый файл останется в библиотеке.')) return;
+  if (deleting.has(id) || clearing || !await confirmDelete(jobs.get(id)?.kind==='download' && jobs.get(id)?.state==='failed' ? 'Удалить загрузку и все её временные файлы? Повторить эту задачу будет невозможно.' : 'Убрать запись из списка задач? Готовый файл останется в библиотеке.')) return;
   deleting.add(id); render();
-  try { await api.delete(id); forgetJob(id); rows(); await refreshJobs(); }
+  try { await afterCancellation(() => api.delete(id)); forgetJob(id); rows(); await refreshJobs(); }
   catch(error) { failure(error); }
   finally { deleting.delete(id); render(); }
 }
@@ -396,7 +462,7 @@ element('clear-jobs').addEventListener('click',async () => {
   clearing=true; render(); let removed=0;
   try {
     for (const id of ids) {
-      try { await api.delete(id); forgetJob(id); removed++; }
+      try { await afterCancellation(() => api.delete(id)); forgetJob(id); removed++; }
       catch(error) { if (error instanceof ApiError && error.status === 409) continue; throw error; }
     }
     rows(); await refreshJobs(); feedback(`Удалено: ${removed}.`);
@@ -417,15 +483,18 @@ function showView(view: 'home' | 'library') {
 }
 async function refreshLibrary() {
   if (libraryLoading || !authenticated) return;
+  const epoch = sessionEpoch;
   libraryLoading=true; element('library-list').setAttribute('aria-busy','true');
   try {
-    libraryData=await api.library();
+    const result=await api.library();
+    if(epoch !== sessionEpoch) return;
+    libraryData=result;
     libraryData.items=libraryData.items.filter(item=>!removedLibraryFiles.has(item.id));
     libraryData.total_bytes=libraryData.items.reduce((sum,item)=>sum+item.size,0);
     autoDownload.update(libraryData.items,deliverFile);render();saveWorkspace();
     libraryView.update(libraryData,libraryDeleting);
-  } catch(error) { failure(error, libraryFeedback); }
-  finally { libraryLoading=false;element('library-list').setAttribute('aria-busy','false');if(currentView==='library' && libraryData?.items.some(item=>active(item))) setTimeout(()=>{if(currentView==='library') void refreshLibrary();},1500); }
+  } catch(error) { if(epoch === sessionEpoch) failure(error, libraryFeedback); }
+  finally { if(epoch !== sessionEpoch) return; libraryLoading=false;element('library-list').setAttribute('aria-busy','false');if(currentView==='library' && libraryData?.items.some(item=>active(item))) setTimeout(()=>{if(currentView==='library') void refreshLibrary();},1500); }
 }
 async function convertLibraryAudio(id:string) {
   try {await api.convertAudio(id);await refreshLibrary();}
@@ -455,14 +524,17 @@ async function removeLibraryFile(id:string) {
 }
 element('library').addEventListener('click',()=>{settings.close();showView('library');});
 async function status() {
+  const epoch = sessionEpoch;
   if (!authenticated) return;
   try {
-    runtime = await api.status(); cookieStatusFresh = true; element('version').textContent = runtime.version;
+    const response = await api.status(); if(epoch !== sessionEpoch) return;
+    runtime = response; cookieStatusFresh = true; element('version').textContent = runtime.version;
     serverStatus(`Uptime: ${Math.floor(runtime.uptime_seconds / 86400)}д ${Math.floor(runtime.uptime_seconds / 3600) % 24}ч ${Math.floor(runtime.uptime_seconds / 60) % 60}м`, 'success');
     renderCookies(runtime.cookies);
     render();
     if(runtime.capabilities.library && (currentView==='library' || autoDownload.snapshot().length)) void refreshLibrary();
   } catch (error) {
+    if(epoch !== sessionEpoch) return;
     cookieStatusFresh = false; renderCookies(runtime?.cookies);
     serverStatus(error instanceof ApiError && error.status === 404 ? 'Нет данных uptime' : 'Сервер недоступен', error instanceof ApiError && error.status === 404 ? 'warning' : 'error');
     if (error instanceof ApiError && error.status === 401) needLogin();
@@ -470,12 +542,22 @@ async function status() {
 }
 function subscribe() {
   events?.close(); events = new EventSource('/api/events');
-  events.addEventListener('jobs', event => { try { jobs = new Map((JSON.parse((event as MessageEvent).data) as Job[]).map(job => [job.id, job])); render(); } catch { feedback('Не удалось прочитать обновление задач.'); } });
-  events.addEventListener('session-expired', needLogin);
+  const source = events;
+  events.addEventListener('jobs', event => { if (source !== events) return; try { ++snapshotRevision; jobs = new Map((JSON.parse((event as MessageEvent).data) as Job[]).map(job => [job.id, job])); render(); } catch { feedback('Не удалось прочитать обновление задач.'); } });
+  events.addEventListener('session-expired', () => {if(source === events) needLogin();});
   events.onerror = () => { serverStatus('Переподключение…', 'error'); cookieStatusFresh = false; renderCookies(runtime?.cookies); };
   events.onopen = () => { void status(); };
 }
-async function connect() { await refreshJobs(); authenticated = true; sessionUI(); subscribe(); void status(); resolve(); }
+async function connect() {
+  if (connecting) return;
+  const epoch = sessionEpoch;
+  connecting = true;
+  try {
+    await refreshJobs();
+    if (epoch !== sessionEpoch) return;
+    retryConnection = false; authenticated = true; sessionUI(); subscribe(); void status(); resolve();
+  } finally {connecting = false;}
+}
 element('auth-form').addEventListener('submit', async event => {
   event.preventDefault(); const button = element<HTMLButtonElement>('auth-submit'); button.disabled = true;
   try { await api.login(element<HTMLInputElement>('auth-token').value); element<HTMLInputElement>('auth-token').value = ''; await connect(); auth.close(); element('auth-error').hidden = true; }
@@ -487,11 +569,7 @@ async function sessionAction() {
   settings.close();
   if (!authenticated) { needLogin(); return; }
   try {
-    await api.logout(); events?.close(); events = null; authenticated = false; runtime = null;
-    clearTimeout(timer); savedBatch = [];
-    autoDownload.clear(); dispatchedDownloads.clear(); queueEntries.clear(); libraryData=undefined;element('library-list').replaceChildren();showView('home');
-    jobs.clear(); entries.clear(); for (const card of cards.values()) card.dispose(); cards.clear(); values = ['']; rows(); render(); sessionUI();
-    serverStatus('Требуется вход', 'neutral'); element('cookie-lifetime').textContent = 'Нет данных'; feedback(); libraryFeedback(); needLogin();
+    await api.logout(); needLogin();
   } catch (error) { failure(error); }
 }
 for (const id of ['logout', 'settings-session']) element(id).addEventListener('click', () => void sessionAction());
@@ -553,4 +631,4 @@ if (restored) {
 element('quality').addEventListener('change',()=>{saveWorkspace();render();});
 rows(); sessionUI(); render();
 void connect().catch(error => { serverStatus('Нет подключения', 'error'); failure(error); });
-setInterval(() => void status(), 30000);
+setInterval(() => { if (retryConnection) void connect().catch(error => failure(error)); else void status(); }, 30000);

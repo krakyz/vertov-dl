@@ -50,7 +50,6 @@ def execute(spec):
         raise ValueError("Output exceeds limit")
     with target.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    source.unlink()
     return {"ok": True, "details": {}, "artifact": target.name, "sha256": digest}
 
 

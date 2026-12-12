@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readWorkspace } from '../apps/web/src/workspace.ts';
+import { readWorkspace, writeWorkspace } from '../apps/web/src/workspace.ts';
 import { AutoDownload } from '../apps/web/src/auto-download.ts';
 
 test('working drafts, modes, links to jobs and pending transfers survive serialization', () => {
@@ -31,4 +31,14 @@ test('browser dispatch history survives reload without restoring invalid IDs', (
   assert.deepEqual(result.dispatchedDownloads,[id]);
   assert.deepEqual(result.pendingDownloads,[]);
   assert.deepEqual(readWorkspace(JSON.stringify({version:1,values:[''],entries:[]})).dispatchedDownloads,[]);
+});
+
+test('oversized history keeps current draft and active links on reload', () => {
+  const entries = Array.from({length: 140}, (_, i) => ({url:'https://example.org/'+i+'x'.repeat(2800),probeId:i.toString(16).padStart(32,'0')}));
+  const data = {version:1, values:[entries[0].url], savedBatch:[], quality:'720', entries, pendingDownloads:[], dispatchedDownloads:[]};
+  const saved = writeWorkspace(data,new Set([entries[1].probeId]));
+  assert.ok(saved.length <= 256000);
+  const restored = readWorkspace(saved);
+  assert.deepEqual(restored.values,data.values);
+  assert.ok(restored.entries.some(e=>e.url === entries[1].url));
 });

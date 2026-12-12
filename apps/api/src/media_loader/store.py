@@ -2,7 +2,18 @@ import time
 import uuid
 from pathlib import Path
 
-from sqlalchemy import JSON, Column, Float, MetaData, String, Table, create_engine, event, select
+from sqlalchemy import (
+    JSON,
+    Column,
+    Float,
+    MetaData,
+    String,
+    Table,
+    create_engine,
+    event,
+    select,
+    text,
+)
 
 metadata = MetaData()
 jobs = Table(
@@ -28,22 +39,35 @@ jobs = Table(
 class Store:
     def __init__(self, directory: Path):
         self.deliveries = {}
-        self.engine = create_engine(f"sqlite:///{directory / 'queue.sqlite3'}")
+        self.engine = create_engine(
+            f"sqlite:///{directory / 'queue.sqlite3'}",
+            hide_parameters=True,
+            connect_args={"timeout": 0},
+        )
 
         @event.listens_for(self.engine, "connect")
         def configure(connection, _):
             connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA busy_timeout=0")
 
         # Initial test schema. Alembic migrations are required before schema v2.
         metadata.create_all(self.engine)
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS jobs_state_created ON jobs(state, created)"
+            )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS jobs_visible_created ON jobs(coalesce(json_extract(details, '$._queue_hidden'), 0), created)"
+            )
 
-    def all(self):
+    def all(self, states=None):
         with self.engine.connect() as connection:
             return [
                 dict(row)
                 for row in connection.execute(
-                    select(jobs).order_by(jobs.c.created.desc())
+                    select(jobs)
+                    .where(jobs.c.state.in_(states) if states is not None else True)
+                    .order_by(jobs.c.created.desc())
                 ).mappings()
             ]
 
@@ -53,7 +77,28 @@ class Store:
             return dict(row) if row else None
 
     def visible(self):
-        return [job for job in self.all() if not (job.get("details") or {}).get("_queue_hidden")]
+        with self.engine.connect() as connection:
+            query = (
+                select(jobs)
+                .where(text("coalesce(json_extract(details, '$._queue_hidden'), 0) = 0"))
+                .order_by(jobs.c.created.desc())
+            )
+            return [dict(row) for row in connection.execute(query).mappings()]
+
+    def claim(self, job_id):
+        with self.engine.begin() as connection:
+            return (
+                connection.execute(
+                    jobs.update()
+                    .where(jobs.c.id == job_id, jobs.c.state == "queued")
+                    .values(
+                        state="probing",
+                        updated=time.time(),
+                        message="Получение данных через прокси",
+                    )
+                ).rowcount
+                == 1
+            )
 
     def dismiss(self, job_id):
         job = self.get(job_id)
@@ -72,9 +117,21 @@ class Store:
                 .values(details={**(job.get("details") or {}), **changes})
             )
 
-    def create(self, kind, source, preset="720"):
+    def create(self, kind, source, preset="720", *, replace=None, prepare=None):
         job_id = uuid.uuid4().hex
+        initial = {
+            "title": "Получение метаданных" if kind == "probe" else "Загрузка медиа",
+        }
+        if prepare:
+            initial.update(prepare(job_id))
+        now = time.time()
+        initial["details"] = {**(initial.get("details") or {}), "queued_at": now}
         with self.engine.begin() as connection:
+            if replace:
+                details = {**(replace.get("details") or {}), "_queue_hidden": True}
+                connection.execute(
+                    jobs.update().where(jobs.c.id == replace["id"]).values(details=details)
+                )
             connection.execute(
                 jobs.insert().values(
                     id=job_id,
@@ -82,15 +139,18 @@ class Store:
                     source=source,
                     preset=preset,
                     state="queued",
-                    title="Получение метаданных" if kind == "probe" else "Загрузка медиа",
+                    **initial,
                     message="В очереди",
-                    created=time.time(),
-                    updated=time.time(),
+                    created=now,
+                    updated=now,
                 )
             )
         return self.get(job_id)
 
     def update(self, job_id, **values):
+        if values.get("state") == "queued":
+            details = values.get("details") or self.get(job_id).get("details") or {}
+            values["details"] = {**details, "queued_at": time.time()}
         with self.engine.begin() as connection:
             connection.execute(
                 jobs.update().where(jobs.c.id == job_id).values(**values, updated=time.time())

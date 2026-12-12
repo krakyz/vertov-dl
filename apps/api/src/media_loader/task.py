@@ -15,20 +15,87 @@ from .cookies import CookieError, CookieVault
 from .video import MP4VideoPP
 
 
-def prepare_selection(output, info):
-    selection = [
-        {"id": f.get("format_id"), "ext": f.get("ext")}
-        for f in info.get("requested_formats") or [info]
-    ]
-    manifest = output / "selection.json"
-    previous = json.loads(manifest.read_text()) if manifest.exists() else None
-    if previous != selection:
+def clear_previous_download(output):
+    # Format IDs do not prove that the upstream bytes are still identical.
+    for old in output.glob("media.*"):
+        if old.is_file():
+            old.unlink()
+
+
+def prepare_http_retry(downloader, info, output):
+    """Resume only a single HTTP representation with a strong validator."""
+    from yt_dlp.networking.exceptions import HTTPError
+
+    url = info.get("url")
+    ext = info.get("ext", "")
+    if (
+        not url
+        or info.get("requested_formats")
+        or info.get("fragments")
+        or info.get("protocol") not in {"http", "https"}
+        or not re.fullmatch("[a-zA-Z0-9]+", ext)
+        or info.get("downloader_options", {}).get("http_chunk_size")
+    ):
+        clear_previous_download(output)
+        return
+    part = output / f"media.{ext}.part"
+    marker = output / "media.resume.json"
+    identity = hashlib.sha256(json.dumps([url, info.get("format_id"), ext]).encode()).hexdigest()
+    try:
+        saved = json.loads(marker.read_text(encoding="utf8"))
+        tag = saved["etag"] if saved["identity"] == identity else ""
+    except (OSError, ValueError, KeyError, TypeError):
+        tag = ""
+    strong = r'"[!#-~]*"'
+    if not isinstance(tag, str) or not re.fullmatch(strong, tag) or not part.is_file():
+        clear_previous_download(output)
+        tag = ""
+    else:
         for old in output.glob("media.*"):
-            if old.is_file():
+            if old != part and old != marker and old.is_file():
                 old.unlink()
-    temporary = output / "selection.pending"
-    temporary.write_text(json.dumps(selection), encoding="utf-8")
-    temporary.replace(manifest)
+    downloader.params["continuedl"] = bool(tag)
+    original = downloader.urlopen
+
+    def open_media(request):
+        if getattr(request, "url", None) != url:
+            return original(request)
+        resume = tag and request.headers.get("Range")
+        if resume:
+            request.headers["If-Range"] = tag
+        try:
+            response = original(request)
+        except HTTPError as exc:
+            if not resume or exc.status != 416:
+                raise
+            exc.close()
+            response = None
+        if resume and (
+            response is None
+            or (
+                response.status == 206
+                and (response.headers.get("ETag") != tag or response.url != url)
+            )
+        ):
+            if response is not None:
+                response.close()
+            request.headers.pop("Range", None)
+            request.headers.pop("If-Range", None)
+            response = original(request)
+            if response.status != 200:
+                response.close()
+                raise ValueError("Invalid HTTP restart response")
+        if response.status == 200:
+            marker.unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
+            current = response.headers.get("ETag", "")
+            if response.url == url and re.fullmatch(strong, current):
+                marker.write_text(
+                    json.dumps({"identity": identity, "etag": current}), encoding="utf8"
+                )
+        return response
+
+    downloader.urlopen = open_media
 
 
 def error_details(error):
@@ -79,14 +146,16 @@ def restrict_python_network(proxy):
 
 def format_selector(kind, preset):
     if kind == "probe":
-        return "best"
+        return "bestvideo*+bestaudio/best/bestvideo/bestaudio"
     if preset.startswith("format:"):
         format_id = preset.removeprefix("format:")
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", format_id):
             raise ValueError("Invalid format ID")
-        return format_id
+        return lambda context: (
+            item for item in context["formats"] if item["format_id"] == format_id
+        )
     if preset == "audio":
-        return "bestaudio"
+        return "bestaudio/best[acodec!=none]"
     if preset == "best":
         return "bestvideo*+bestaudio/best"
     height = int(preset)
@@ -178,10 +247,11 @@ def execute(spec):
         "quiet": True,
         "noplaylist": True,
         "cachedir": False,
-        "continuedl": True,
+        "continuedl": False,
         "socket_timeout": 20,
-        "retries": 2,
+        "retries": 0,
         "fragment_retries": 2,
+        "skip_unavailable_fragments": False,
         "extractor_retries": 1,
         "concurrent_fragment_downloads": 1,
         "max_filesize": spec["max_bytes"],
@@ -262,7 +332,7 @@ def execute(spec):
         print(json.dumps({"event": "phase", "state": "downloading"}), flush=True)
         if spec["preset"] != "audio" and info.get("vcodec") != "none":
             downloader.add_post_processor(MP4VideoPP(downloader))
-        prepare_selection(output, info)
+        prepare_http_retry(downloader, info, output)
         downloader.process_info(info)
     files = [
         p

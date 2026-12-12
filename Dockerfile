@@ -21,7 +21,7 @@ COPY scripts/check-native.py /opt/media-tools/check-native.py
 RUN python /opt/media-tools/check-native.py > /opt/media-tools/native-security.json
 COPY --from=deno /usr/bin/deno /usr/local/bin/deno
 WORKDIR /app
-LABEL org.opencontainers.image.title="vertov-dl" org.opencontainers.image.version="0.1.0-alpha.1" org.opencontainers.image.licenses="MPL-2.0"
+LABEL org.opencontainers.image.title="vertov-dl" org.opencontainers.image.version="0.1.0-alpha.2" org.opencontainers.image.licenses="MPL-2.0"
 COPY requirements.lock pyproject.toml LICENSE NOTICE.md THIRD_PARTY_NOTICES.md ./
 RUN pip install --no-cache-dir -r requirements.lock
 COPY LICENSES LICENSES
@@ -33,5 +33,5 @@ RUN chmod 755 /opt/media-tools/ffmpeg /opt/media-tools/ffprobe
 COPY --from=web /build/apps/web/dist /app/web
 USER 10001:10001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:47831/healthz', timeout=3)"
+    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.getenv('MEDIA_PORT','47831'), timeout=3)"
 CMD ["python", "-m", "media_loader"]

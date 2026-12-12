@@ -72,19 +72,25 @@ def test_background_enrichment_does_not_delay_ready_or_extend_ttl(tmp_path, monk
                 await release.wait()
                 return json.dumps(media).encode(), b""
 
+        attempts = 0
+
         async def create(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("temporary spawn failure")
             return Process()
 
         monkeypatch.setattr("media_loader.artifact.asyncio.create_subprocess_exec", create)
         worker = asyncio.create_task(enrich_library(settings, store))
         try:
-            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.wait_for(started.wait(), 6)
             assert store.get(job["id"])["state"] == "completed"
-            assert not store.get(job["id"])["details"]
+            assert "artifact_media" not in store.get(job["id"])["details"]
             release.set()
             for _ in range(20):
                 await asyncio.sleep(0)
-                if store.get(job["id"])["details"]:
+                if "artifact_media" in store.get(job["id"])["details"]:
                     break
             result = store.get(job["id"])
             assert result["details"]["artifact_media"] == media
